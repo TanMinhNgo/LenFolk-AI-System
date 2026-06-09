@@ -30,9 +30,6 @@ from pathlib import Path
 from urllib import request as urlrequest
 from urllib import error as urlerror
 
-# Thêm thư mục Music_Demo vào path
-sys.path.insert(0, str(Path(__file__).parent))
-
 # Cấu hình UTF-8 console cho Windows để tránh lỗi UnicodeEncodeError
 if sys.platform.startswith('win'):
     try:
@@ -87,8 +84,8 @@ if "KERAS_HOME" not in os.environ:
 Path(os.environ["KERAS_HOME"]).mkdir(parents=True, exist_ok=True)
 
 # Import analyzers (after env/ffmpeg/cache setup)
-from Music_Demo.src.tools.bamboo_flute_analyzer import BambooFluteAnalyzer
-from Music_Demo.src.tools.advanced_bamboo_analyzer import AdvancedBambooFluteAnalyzer, CREPE_AVAILABLE
+from .tools.bamboo_flute_analyzer import BambooFluteAnalyzer
+from .tools.advanced_bamboo_analyzer import AdvancedBambooFluteAnalyzer, CREPE_AVAILABLE
 
 # ──────────────────────────────────────────────
 # JSON serializer helper (fix numpy/bool types)

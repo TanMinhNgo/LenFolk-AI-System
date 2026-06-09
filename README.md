@@ -470,7 +470,8 @@ tần số đo được, độ lệch Hz/cents, phần trăm chính xác và nh�
 
 Dự án có sẵn `render.yaml` cho Render Blueprint. Cấu hình mặc định dùng Python
 3.12 và không cài TensorFlow/CREPE để phù hợp giới hạn RAM của gói miễn phí.
-Endpoint nâng cao vẫn dùng YIN.
+Endpoint nâng cao vẫn dùng YIN. API hiện nằm tại `src/webhook.py`, vì vậy Render
+khởi động bằng `uvicorn src.webhook:app`.
 
 1. Đưa thư mục `Music_Demo` lên một repository GitHub, GitLab hoặc Bitbucket.
 2. Mở Render Dashboard, chọn **New > Blueprint**.
