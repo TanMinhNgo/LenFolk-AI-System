@@ -87,8 +87,8 @@ if "KERAS_HOME" not in os.environ:
 Path(os.environ["KERAS_HOME"]).mkdir(parents=True, exist_ok=True)
 
 # Import analyzers (after env/ffmpeg/cache setup)
-from bamboo_flute_analyzer import BambooFluteAnalyzer
-from advanced_bamboo_analyzer import AdvancedBambooFluteAnalyzer, CREPE_AVAILABLE
+from Music_Demo.src.tools.bamboo_flute_analyzer import BambooFluteAnalyzer
+from Music_Demo.src.tools.advanced_bamboo_analyzer import AdvancedBambooFluteAnalyzer, CREPE_AVAILABLE
 
 # ──────────────────────────────────────────────
 # JSON serializer helper (fix numpy/bool types)
