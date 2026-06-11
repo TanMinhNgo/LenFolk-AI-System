@@ -48,7 +48,7 @@ if ($NoRun) {
 & $venvActivate
 Push-Location $scriptDir
 try {
-    & $venvPython -m uvicorn webhook:app --host localhost --port $Port --reload
+    & $venvPython -m uvicorn src.webhook:app --host localhost --port $Port --reload
 }
 finally {
     Pop-Location

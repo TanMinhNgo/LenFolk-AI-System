@@ -11,18 +11,19 @@ Endpoints:
   GET  /docs                - Swagger UI (tự động)
 
 Cách chạy:
-python -m uvicorn webhook:app --host localhost --port 8000 --reload
+python -m uvicorn src.webhook:app --host localhost --port 8000 --reload
 C:\Users\Admin\PycharmProjects\PythonProject\.venv312\Scripts\Activate.ps1
 """
 
+import asyncio
 import io
+import logging
 import math
 import os
 import re
 import sys
 import json
 import uuid
-import traceback
 import tempfile
 import base64
 import unicodedata
@@ -45,6 +46,8 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 # pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
+# pyrefly: ignore [missing-import]
+from fastapi.concurrency import run_in_threadpool
 import aiofiles
 
 try:
@@ -139,8 +142,14 @@ ALLOWED_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".aac", ".m4a"}
 TEMP_DIR = Path(tempfile.gettempdir()) / "bamboo_flute_api"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
+logger = logging.getLogger(__name__)
+
 ENABLE_FLUTE_ONLY = os.getenv("ENABLE_FLUTE_ONLY", "1").strip()
 MIN_FLUTE_SCORE = int(os.getenv("MIN_FLUTE_SCORE", "4").strip())
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "15").strip())
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+ANALYSIS_CONCURRENCY = max(1, int(os.getenv("ANALYSIS_CONCURRENCY", "1").strip()))
+ANALYSIS_SEMAPHORE = asyncio.Semaphore(ANALYSIS_CONCURRENCY)
 
 CREPE_WARMUP = os.getenv("CREPE_WARMUP", "1").strip()
 ADVANCED_FAST_DEFAULT = os.getenv("ADVANCED_FAST_DEFAULT", "0").strip()
@@ -462,10 +471,28 @@ async def save_upload(file: UploadFile) -> Path:
     """Lưu file upload vào thư mục tạm, trả về path."""
     ext = Path(file.filename).suffix.lower()
     tmp_path = TEMP_DIR / f"{uuid.uuid4().hex}{ext}"
-    async with aiofiles.open(tmp_path, "wb") as f:
-        content = await file.read()
-        await f.write(content)
-    return tmp_path
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    total_bytes = 0
+    try:
+        async with aiofiles.open(tmp_path, "wb") as f:
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File vượt quá giới hạn {MAX_UPLOAD_MB} MB.",
+                    )
+                await f.write(chunk)
+        return tmp_path
+    except Exception:
+        cleanup(tmp_path)
+        raise
+
+
+async def run_analysis(func, *args, **kwargs):
+    """Serialize CPU-heavy analysis to keep small instances responsive."""
+    async with ANALYSIS_SEMAPHORE:
+        return await run_in_threadpool(func, *args, **kwargs)
 
 
 def cleanup(path: Path) -> None:
@@ -539,7 +566,7 @@ async def analyze_basic(
 
     try:
         analyzer = BambooFluteAnalyzer(str(tmp_path), max_duration_sec=_resolve_duration(max_duration_sec))
-        results = analyzer.run_full_analysis()
+        results = await run_analysis(analyzer.run_full_analysis)
         results["file_info"]["original_filename"] = file.filename
         _enforce_flute_only(results)
         request_context = _build_target_analysis(
@@ -557,8 +584,11 @@ async def analyze_basic(
             "request_context": request_context,
         }
         return JSONResponse(content=safe_jsonable(response))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi phân tích: {str(e)}\n{traceback.format_exc()}")
+        logger.exception("Basic analysis failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi phân tích: {str(e)}")
 
 
 @app.post("/analyze/advanced", tags=["Analysis"])
@@ -593,7 +623,7 @@ async def analyze_advanced(
     try:
         options = _resolve_advanced_options(fast, max_duration_sec)
         analyzer = AdvancedBambooFluteAnalyzer(str(tmp_path), **options)
-        results = analyzer.run_advanced_analysis()
+        results = await run_analysis(analyzer.run_advanced_analysis)
         results["file_info"]["original_filename"] = file.filename
         results["meta"] = {"crepe_used": CREPE_AVAILABLE}
         _enforce_flute_only(results)
@@ -613,8 +643,11 @@ async def analyze_advanced(
             "request_context": request_context,
         }
         return JSONResponse(content=safe_jsonable(response))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi phân tích nâng cao: {str(e)}\n{traceback.format_exc()}")
+        logger.exception("Advanced analysis failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi phân tích nâng cao: {str(e)}")
 
 
 @app.post("/analyze/compare", tags=["Analysis"])
@@ -646,13 +679,13 @@ async def analyze_compare(
     try:
         duration = _resolve_duration(max_duration_sec)
         basic_analyzer = BambooFluteAnalyzer(str(tmp_path), max_duration_sec=duration)
-        basic_results = basic_analyzer.run_full_analysis()
+        basic_results = await run_analysis(basic_analyzer.run_full_analysis)
         basic_results["file_info"]["original_filename"] = file.filename
         _enforce_flute_only(basic_results)
 
         options = _resolve_advanced_options(fast, max_duration_sec)
         advanced_analyzer = AdvancedBambooFluteAnalyzer(str(tmp_path), **options)
-        advanced_results = advanced_analyzer.run_advanced_analysis()
+        advanced_results = await run_analysis(advanced_analyzer.run_advanced_analysis)
         advanced_results["file_info"]["original_filename"] = file.filename
 
         # Build comparison
@@ -704,8 +737,11 @@ async def analyze_compare(
         }
 
         return JSONResponse(content=safe_jsonable(comparison))
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi so sánh: {str(e)}\n{traceback.format_exc()}")
+        logger.exception("Comparison analysis failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi so sánh: {str(e)}")
 
 
 @app.post("/analyze/visualize", tags=["Visualization"])
@@ -739,17 +775,17 @@ async def analyze_visualize(
     try:
         if mode == "basic":
             analyzer = BambooFluteAnalyzer(str(tmp_path), max_duration_sec=_resolve_duration(max_duration_sec))
-            results = analyzer.run_full_analysis()
+            results = await run_analysis(analyzer.run_full_analysis)
             results["file_info"]["original_filename"] = file.filename
             _enforce_flute_only(results)
-            analyzer.visualize_results(save_path=str(plot_path))
+            await run_analysis(analyzer.visualize_results, save_path=str(plot_path))
         else:
             options = _resolve_advanced_options(fast, max_duration_sec)
             analyzer = AdvancedBambooFluteAnalyzer(str(tmp_path), **options)
-            results = analyzer.run_advanced_analysis()
+            results = await run_analysis(analyzer.run_advanced_analysis)
             results["file_info"]["original_filename"] = file.filename
             _enforce_flute_only(results)
-            analyzer.visualize_advanced_results(results, save_path=str(plot_path))
+            await run_analysis(analyzer.visualize_advanced_results, results, save_path=str(plot_path))
             results["meta"] = {"crepe_used": CREPE_AVAILABLE}
 
         # Encode PNG → base64
@@ -764,8 +800,11 @@ async def analyze_visualize(
                 "data": img_b64,
             }
         })
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi tạo visualization: {str(e)}\n{traceback.format_exc()}")
+        logger.exception("Visualization failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi tạo visualization: {str(e)}")
 
 
 @app.post("/analyze/visualize/download", tags=["Visualization"])
@@ -795,15 +834,15 @@ async def analyze_visualize_download(
     try:
         if mode == "basic":
             analyzer = BambooFluteAnalyzer(str(tmp_path), max_duration_sec=_resolve_duration(max_duration_sec))
-            results = analyzer.run_full_analysis()
+            results = await run_analysis(analyzer.run_full_analysis)
             _enforce_flute_only(results)
-            analyzer.visualize_results(save_path=str(plot_path))
+            await run_analysis(analyzer.visualize_results, save_path=str(plot_path))
         else:
             options = _resolve_advanced_options(fast, max_duration_sec)
             analyzer = AdvancedBambooFluteAnalyzer(str(tmp_path), **options)
-            results = analyzer.run_advanced_analysis()
+            results = await run_analysis(analyzer.run_advanced_analysis)
             _enforce_flute_only(results)
-            analyzer.visualize_advanced_results(results, save_path=str(plot_path))
+            await run_analysis(analyzer.visualize_advanced_results, results, save_path=str(plot_path))
 
         cleanup(tmp_path)
 
@@ -814,10 +853,15 @@ async def analyze_visualize_download(
             filename=f"{original_stem}_{mode}_analysis.png",
             background=background_tasks,
         )
+    except HTTPException:
+        cleanup(tmp_path)
+        cleanup(plot_path)
+        raise
     except Exception as e:
         cleanup(tmp_path)
         cleanup(plot_path)
-        raise HTTPException(status_code=500, detail=f"Lỗi: {str(e)}\n{traceback.format_exc()}")
+        logger.exception("Visualization download failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi: {str(e)}")
 
 
 @app.on_event("startup")
@@ -840,7 +884,7 @@ if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8001))
     uvicorn.run(
-        "webhook:app",
+        "src.webhook:app",
         host="0.0.0.0",
         port=port,
         reload=True,
