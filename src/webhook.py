@@ -416,6 +416,19 @@ def _frequency_to_note(frequency_hz: float) -> str | None:
     return f"{note_names[midi_note % 12]}{midi_note // 12 - 1}"
 
 
+def _pitch_accuracy(absolute_cents: float) -> float:
+    """Map pitch error to a forgiving score inside 25 cents, then penalize sharply."""
+    if absolute_cents <= 10:
+        return 100.0
+    if absolute_cents <= 25:
+        return 100.0 - (absolute_cents - 10.0) * (10.0 / 15.0)
+    if absolute_cents <= 50:
+        return 90.0 - (absolute_cents - 25.0) * (30.0 / 25.0)
+    if absolute_cents <= 100:
+        return 60.0 - (absolute_cents - 50.0) * (60.0 / 50.0)
+    return 0.0
+
+
 def _build_target_analysis(message: str | None, measured_frequency_hz: float) -> dict:
     target = _parse_target_note(message)
     context = {
@@ -437,7 +450,7 @@ def _build_target_analysis(message: str | None, measured_frequency_hz: float) ->
 
     cents_error = 1200 * math.log2(measured_frequency_hz / target["frequency_hz"])
     absolute_cents = abs(cents_error)
-    accuracy = max(0.0, 100.0 - min(absolute_cents, 100.0))
+    accuracy = _pitch_accuracy(absolute_cents)
     if absolute_cents <= 10:
         feedback = "Cao độ rất chính xác."
     elif absolute_cents <= 25:
@@ -457,6 +470,41 @@ def _build_target_analysis(message: str | None, measured_frequency_hz: float) ->
         "feedback": feedback,
     }
     return context
+
+
+def _score_label(score: int) -> str:
+    if score >= 85:
+        return "Xuất Sắc 🌟"
+    if score >= 70:
+        return "Tốt ✨"
+    if score >= 55:
+        return "Khá 👍"
+    if score >= 40:
+        return "Trung Bình ⚠️"
+    return "Cần Cải Thiện ❌"
+
+
+def _apply_target_score(results: dict, request_context: dict) -> None:
+    """Make target-note accuracy the primary component of the final score."""
+    target_analysis = request_context.get("target_analysis")
+    if not target_analysis:
+        return
+
+    quality = results.setdefault("quality_score", {})
+    base_score = int(quality.get("overall_score", 0) or 0)
+    pitch_score = float(target_analysis.get("accuracy_percent", 0) or 0)
+    final_score = round(base_score * 0.3 + pitch_score * 0.7)
+
+    quality["audio_quality_score"] = base_score
+    quality["pitch_accuracy_score"] = round(pitch_score, 2)
+    quality["overall_score"] = final_score
+    quality["quality_label"] = _score_label(final_score)
+
+    recommendations = quality.setdefault("recommendations", [])
+    if pitch_score < 60:
+        recommendations.insert(0, f"✗ Sai nốt mục tiêu: {target_analysis['feedback']}")
+    elif pitch_score < 90:
+        recommendations.insert(0, f"⚠ Cần chỉnh cao độ: {target_analysis['feedback']}")
 
 
 def validate_audio_file(file: UploadFile) -> None:
@@ -577,6 +625,7 @@ async def analyze_basic(
             message,
             results.get("pitch_analysis", {}).get("average_frequency", 0),
         )
+        _apply_target_score(results, request_context)
         results["request_context"] = request_context
         if use_llm:
             summary = summarize_basic(results)
@@ -586,7 +635,11 @@ async def analyze_basic(
             "file_info": results.get("file_info", {}),
             "summary": summary,
             "request_context": request_context,
-            "meta": {"analysis_mode": "fast" if use_fast else "full"},
+            "meta": {
+                "analysis_mode": "fast" if use_fast else "full",
+                "audio_quality_score": results.get("quality_score", {}).get("audio_quality_score"),
+                "pitch_accuracy_score": results.get("quality_score", {}).get("pitch_accuracy_score"),
+            },
         }
         return JSONResponse(content=safe_jsonable(response))
     except HTTPException:
@@ -636,6 +689,7 @@ async def analyze_advanced(
         crepe_pitch = (pitch_comparison.get("crepe") or {}).get("average_pitch", 0)
         yin_pitch = (pitch_comparison.get("yin") or {}).get("average_pitch", 0)
         request_context = _build_target_analysis(message, crepe_pitch or yin_pitch)
+        _apply_target_score(results, request_context)
         results["request_context"] = request_context
         if use_llm:
             summary = summarize_advanced(results)
@@ -693,22 +747,22 @@ async def analyze_compare(
         advanced_results = await run_analysis(advanced_analyzer.run_advanced_analysis)
         advanced_results["file_info"]["original_filename"] = file.filename
 
-        # Build comparison
-        basic_score = basic_results["quality_score"]["overall_score"]
-        advanced_score = advanced_results["quality_score"]["overall_score"]
-
         pitch_basic = basic_results["pitch_analysis"]["average_frequency"]
         pitch_yin_adv = advanced_results.get("pitch_comparison", {}).get("yin", {}).get("average_pitch", 0)
         pitch_crepe = advanced_results.get("pitch_comparison", {}).get("crepe", {})
         pitch_crepe_val = pitch_crepe.get("average_pitch", 0) if pitch_crepe else 0
         measured_pitch = pitch_crepe_val or pitch_yin_adv or pitch_basic
         request_context = _build_target_analysis(message, measured_pitch)
+        _apply_target_score(basic_results, request_context)
+        _apply_target_score(advanced_results, request_context)
         basic_results["request_context"] = request_context
         advanced_results["request_context"] = request_context
 
         agreement = advanced_results.get("pitch_comparison", {}).get("agreement_percentage", None)
 
         # Recommendation
+        basic_score = basic_results["quality_score"]["overall_score"]
+        advanced_score = advanced_results["quality_score"]["overall_score"]
         if advanced_score > basic_score + 5:
             recommendation = "✓ Phân tích nâng cao cho điểm cao hơn đáng kể"
         elif advanced_score < basic_score - 5:
