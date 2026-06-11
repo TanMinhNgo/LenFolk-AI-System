@@ -153,6 +153,7 @@ ANALYSIS_SEMAPHORE = asyncio.Semaphore(ANALYSIS_CONCURRENCY)
 
 CREPE_WARMUP = os.getenv("CREPE_WARMUP", "1").strip()
 ADVANCED_FAST_DEFAULT = os.getenv("ADVANCED_FAST_DEFAULT", "0").strip()
+BASIC_FAST_DEFAULT = os.getenv("BASIC_FAST_DEFAULT", "0").strip()
 ADVANCED_MAX_DURATION_SEC = float(os.getenv("ADVANCED_MAX_DURATION_SEC", "0") or 0)
 CREPE_FAST_MODEL_CAPACITY = os.getenv("CREPE_FAST_MODEL_CAPACITY", "tiny").strip()
 CREPE_FAST_STEP_SIZE = int(os.getenv("CREPE_FAST_STEP_SIZE", "20") or 20)
@@ -523,7 +524,7 @@ def _enforce_flute_only(results: dict):
 # ──────────────────────────────────────────────
 
 @app.get("/health", tags=["System"])
-def health_check():
+async def health_check():
     """Kiểm tra trạng thái server và thư viện."""
     return {
         "status": "ok",
@@ -545,6 +546,7 @@ async def analyze_basic(
         description="Mô tả bài học/nốt mục tiêu, ví dụ: 'Người dùng đang thổi nốt Đô (C5)'",
     ),
     max_duration_sec: float | None = Query(None, description="Giới hạn thời lượng đọc (giây) để tăng tốc"),
+    fast: bool | None = Query(None, description="Dùng pipeline nhanh, phù hợp instance nhỏ"),
     use_llm: bool = Query(False, description="Sử dụng LLM AI để tóm tắt nhận xét (sẽ làm tăng thời gian phản hồi)"),
 ):
     """
@@ -566,7 +568,9 @@ async def analyze_basic(
 
     try:
         analyzer = BambooFluteAnalyzer(str(tmp_path), max_duration_sec=_resolve_duration(max_duration_sec))
-        results = await run_analysis(analyzer.run_full_analysis)
+        use_fast = _to_bool(BASIC_FAST_DEFAULT) if fast is None else fast
+        analysis_func = analyzer.run_fast_analysis if use_fast else analyzer.run_full_analysis
+        results = await run_analysis(analysis_func)
         results["file_info"]["original_filename"] = file.filename
         _enforce_flute_only(results)
         request_context = _build_target_analysis(
@@ -582,6 +586,7 @@ async def analyze_basic(
             "file_info": results.get("file_info", {}),
             "summary": summary,
             "request_context": request_context,
+            "meta": {"analysis_mode": "fast" if use_fast else "full"},
         }
         return JSONResponse(content=safe_jsonable(response))
     except HTTPException:

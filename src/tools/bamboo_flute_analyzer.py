@@ -15,6 +15,7 @@ import soundfile as sf
 from pathlib import Path
 import json
 import sys
+import time
 import warnings
 
 # Cấu hình UTF-8 console cho Windows để tránh lỗi UnicodeEncodeError
@@ -351,6 +352,91 @@ class BambooFluteAnalyzer:
         features['quality_score'] = quality_score
         features['instrument_check'] = self._evaluate_instrument(features)
 
+        return features
+
+    def run_fast_analysis(self):
+        """Run the scoring pipeline with one shared STFT and no unused features."""
+        started_at = time.perf_counter()
+        self.load_audio()
+
+        f0 = librosa.yin(
+            self.y,
+            fmin=librosa.note_to_hz("C2"),
+            fmax=librosa.note_to_hz("C7"),
+            sr=self.sr,
+            frame_length=1024,
+            hop_length=512,
+        )
+        valid_f0 = f0[np.isfinite(f0) & (f0 > 0)]
+        if valid_f0.size:
+            pitch_analysis = {
+                "average_frequency": float(np.mean(valid_f0)),
+                "std_frequency": float(np.std(valid_f0)),
+                "min_frequency": float(np.min(valid_f0)),
+                "max_frequency": float(np.max(valid_f0)),
+                "frequency_range": float(np.ptp(valid_f0)),
+            }
+        else:
+            pitch_analysis = {
+                "average_frequency": 0.0,
+                "std_frequency": 0.0,
+                "min_frequency": 0.0,
+                "max_frequency": 0.0,
+                "frequency_range": 0.0,
+            }
+
+        magnitude = np.abs(librosa.stft(self.y, n_fft=1024, hop_length=512))
+        centroid = librosa.feature.spectral_centroid(S=magnitude, sr=self.sr)[0]
+        rolloff = librosa.feature.spectral_rolloff(S=magnitude, sr=self.sr)[0]
+        bandwidth = librosa.feature.spectral_bandwidth(S=magnitude, sr=self.sr)[0]
+        contrast = librosa.feature.spectral_contrast(S=magnitude, sr=self.sr)
+        flatness = librosa.feature.spectral_flatness(S=magnitude)[0]
+        spectral_features = {
+            "spectral_centroid_mean": float(np.mean(centroid)),
+            "spectral_centroid_std": float(np.std(centroid)),
+            "spectral_rolloff_mean": float(np.mean(rolloff)),
+            "spectral_rolloff_std": float(np.std(rolloff)),
+            "spectral_bandwidth_mean": float(np.mean(bandwidth)),
+            "spectral_bandwidth_std": float(np.std(bandwidth)),
+            "spectral_contrast_mean": float(np.mean(contrast)),
+            "spectral_contrast_std": float(np.std(contrast)),
+            "spectral_flatness_mean": float(np.mean(flatness)),
+            "spectral_flatness_std": float(np.std(flatness)),
+        }
+
+        zcr = librosa.feature.zero_crossing_rate(self.y, hop_length=512)[0]
+        rms = librosa.feature.rms(S=magnitude, frame_length=1024, hop_length=512)[0]
+        temporal_features = {
+            "zero_crossing_rate_mean": float(np.mean(zcr)),
+            "zero_crossing_rate_std": float(np.std(zcr)),
+            "rms_energy_mean": float(np.mean(rms)),
+            "rms_energy_std": float(np.std(rms)),
+            "tempo": 0.0,
+            "num_beats": 0,
+        }
+
+        total_energy = float(np.sum(self.y ** 2))
+        harmonic_ratio = float(np.clip(1.0 - np.mean(flatness), 0.0, 1.0))
+        harmony_analysis = {
+            "harmonic_energy": total_energy * harmonic_ratio,
+            "percussive_energy": total_energy * (1.0 - harmonic_ratio),
+            "harmonic_ratio": harmonic_ratio,
+        }
+        features = {
+            "file_info": {
+                "filename": str(Path(self.audio_path).name),
+                "duration": float(self.duration),
+                "sample_rate": int(self.sr),
+            },
+            "pitch_analysis": pitch_analysis,
+            "spectral_features": spectral_features,
+            "temporal_features": temporal_features,
+            "mfcc_features": {},
+            "harmony_analysis": harmony_analysis,
+        }
+        features["quality_score"] = self.calculate_quality_score(features)
+        features["instrument_check"] = self._evaluate_instrument(features)
+        print(f"Fast analysis completed in {time.perf_counter() - started_at:.2f}s")
         return features
 
     def _evaluate_instrument(self, features):
